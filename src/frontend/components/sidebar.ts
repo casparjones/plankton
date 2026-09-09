@@ -1,7 +1,9 @@
 // Sidebar: Projektliste gruppiert nach Owner, aufklappbar, mit Drag&Drop.
 // Enthält Suche (Frontend-Filter) und Sortierung (persistiert in localStorage).
+// Projekte mit "/" im Titel werden als virtuelle Ordner dargestellt (siehe project-tree.ts).
 
 import Sortable from 'sortablejs';
+import type { SortableEvent } from 'sortablejs';
 import api from '../api';
 import { state } from '../state';
 import { openProject, deleteProject, loadProjects, createProject } from '../services/project-service';
@@ -9,6 +11,9 @@ import { toastPrompt } from '../toast';
 import { toast, toastConfirm } from '../toast';
 import { t } from '../i18n';
 import type { ProjectDoc } from '../types';
+import { buildProjectTree, ancestorFolderPaths, planProjectMove } from './project-tree';
+import type { MovePlan } from './project-tree';
+import type { TreeNode, FolderNode } from './project-tree';
 
 const UNASSIGNED = '__unassigned__';
 
@@ -249,16 +254,6 @@ const manualToggle = new Set<string>();
 // SortableJS-Instanzen für Cleanup
 let sortableInstances: Sortable[] = [];
 
-function groupProjects(): Map<string, ProjectDoc[]> {
-  const groups = new Map<string, ProjectDoc[]>();
-  for (const p of state.projects) {
-    const key = p.owner || UNASSIGNED;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push(p);
-  }
-  return groups;
-}
-
 function sortedGroupKeys(groups: Map<string, ProjectDoc[]>): string[] {
   const me = state.currentUser?.display_name || '';
   const keys = [...groups.keys()];
@@ -292,28 +287,122 @@ function toggleGroup(key: string): void {
   renderProjectList();
 }
 
-async function reassignOwner(projectId: string, newOwner: string | null): Promise<void> {
+/** Liest die DOM-Reihenfolge aller Projekt-Einträge (auch in Ordnern – Dokumentreihenfolge). */
+function readDomOrderIds(): string[] {
+  const allItems = document.querySelectorAll<HTMLElement>('#project-list .project-item[data-id]');
+  return Array.from(allItems).map(el => el.dataset.id!).filter(Boolean);
+}
+
+async function persistProjectOrder(ids: string[] = readDomOrderIds()): Promise<void> {
+  if (ids.length === 0) return;
+  // Optimistisch: state.projects entsprechend umsortieren
+  const idIndex = new Map(ids.map((id, i) => [id, i]));
+  state.projects.sort((a, b) => {
+    const ai = idIndex.get(a._id) ?? Number.MAX_SAFE_INTEGER;
+    const bi = idIndex.get(b._id) ?? Number.MAX_SAFE_INTEGER;
+    return ai - bi;
+  });
   try {
-    const project = await api.get<ProjectDoc>(`/api/projects/${projectId}`);
-    project.owner = newOwner;
-    await api.put(`/api/projects/${projectId}`, project);
-    await loadProjects();
-    toast.success(`"${project.title}" → ${newOwner ?? 'Nicht zugeordnet'}`);
+    await api.post('/api/projects/reorder', { ids });
+    toast.success(t('sidebar.reorderSaved') || 'Reihenfolge gespeichert', { timeout: 1500 });
   } catch (err) {
-    console.error('Reassign failed:', err);
-    toast.error('Zuweisen fehlgeschlagen');
-    await loadProjects();
+    console.error('Reorder projects failed:', err);
+    toast.error('Reihenfolge konnte nicht gespeichert werden');
   }
 }
 
-function createProjectItem(p: ProjectDoc): HTMLLIElement {
+// ─── Virtuelle Ordner (Auf/Zu-Zustand) ──────────────────────────────────────
+
+const FOLDER_STORAGE_KEY = 'plankton_sidebar_folders_collapsed';
+/** Einrückung pro Ordner-Ebene in Pixel */
+const INDENT_STEP = 14;
+
+function loadCollapsedFolders(): string[] {
+  try {
+    const raw = localStorage.getItem(FOLDER_STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Zugeklappte Ordner. Schlüssel "<owner>::<pfad>", damit gleiche Pfade in verschiedenen Owner-Gruppen unabhängig sind. */
+const collapsedFolders = new Set<string>(loadCollapsedFolders());
+
+function saveCollapsedFolders(): void {
+  try { localStorage.setItem(FOLDER_STORAGE_KEY, JSON.stringify([...collapsedFolders])); } catch {}
+}
+
+function folderKey(ownerKey: string, path: string): string {
+  return `${ownerKey}::${path}`;
+}
+
+function isFolderExpanded(ownerKey: string, path: string): boolean {
+  // Bei aktiver Suche immer alles aufklappen, damit Treffer sichtbar sind
+  if (currentSearch.trim()) return true;
+  return !collapsedFolders.has(folderKey(ownerKey, path));
+}
+
+function toggleFolder(ownerKey: string, path: string): void {
+  const key = folderKey(ownerKey, path);
+  if (collapsedFolders.has(key)) collapsedFolders.delete(key);
+  else collapsedFolders.add(key);
+  saveCollapsedFolders();
+  renderProjectList();
+}
+
+/** Letztes Projekt, für das die Ordner automatisch aufgeklappt wurden. */
+let lastAutoExpandedProjectId: string | null = null;
+
+/** Klappt beim Projektwechsel alle Ordner auf, in denen das aktive Projekt liegt. */
+function ensureActiveProjectVisible(): void {
+  const active = state.project;
+  if (!active || active._id === lastAutoExpandedProjectId) return;
+  lastAutoExpandedProjectId = active._id;
+  const ownerKey = active.owner || UNASSIGNED;
+  let changed = false;
+  for (const path of ancestorFolderPaths(active.title, state.projects)) {
+    if (collapsedFolders.delete(folderKey(ownerKey, path))) changed = true;
+  }
+  if (changed) saveCollapsedFolders();
+}
+
+/** Enthält der Ordner (rekursiv) das aktive Projekt? */
+function folderContainsActive(node: FolderNode): boolean {
+  const activeId = state.project?._id;
+  if (!activeId) return false;
+  return node.children.some(c => c.kind === 'project' ? c.project._id === activeId : folderContainsActive(c));
+}
+
+// ─── Rendering ──────────────────────────────────────────────────────────────
+
+/** Zuordnung gerenderter <li>-Elemente zu ihrem Baum-Knoten (für Drag&Drop-Auswertung). */
+const nodeByEl = new WeakMap<HTMLElement, TreeNode>();
+
+/** Verzögerung, nach der ein zugeklappter Ordner beim Darüber-Ziehen aufklappt. */
+const DRAG_HOVER_EXPAND_MS = 600;
+
+interface RenderCtx {
+  /** Owner-Gruppe, zu der die Einträge gehören */
+  ownerKey: string;
+  /** Drag&Drop aktiv (nur bei manueller Sortierung) */
+  dragEnabled: boolean;
+  /** Linke Grund-Einrückung in Pixel (Ebene 0) */
+  baseIndent: number;
+}
+
+function createProjectItem(p: ProjectDoc, displayName: string, indentPx: number): HTMLLIElement {
   const li = document.createElement('li');
   li.className = 'project-item' + (p._id === state.project?._id ? ' active' : '');
   li.dataset.id = p._id;
+  li.style.paddingLeft = `${indentPx}px`;
+  // Voller Pfad als Tooltip, wenn nur das letzte Segment angezeigt wird
+  if (displayName !== p.title) li.title = p.title;
 
   const nameSpan = document.createElement('span');
   nameSpan.className = 'project-name';
-  nameSpan.textContent = p.title;
+  nameSpan.textContent = displayName;
   nameSpan.addEventListener('click', () => openProject(p.slug || p._id));
   li.appendChild(nameSpan);
 
@@ -324,12 +413,232 @@ function createProjectItem(p: ProjectDoc): HTMLLIElement {
     delBtn.title = 'Projekt löschen';
     delBtn.addEventListener('click', (e: Event) => {
       e.stopPropagation();
-      toastConfirm(`Projekt "${p.title}" löschen?`).then(ok => ok && deleteProject(p._id));
+      toastConfirm(`Projekt "${p.title}" löschen?`).then(ok => { if (ok) deleteProject(p._id); });
     });
     li.appendChild(delBtn);
   }
 
   return li;
+}
+
+/** Erzeugt einen virtuellen Ordner inkl. seiner (rekursiv gerenderten) Kinder. */
+function createFolderItem(node: FolderNode, ctx: RenderCtx, level: number): HTMLLIElement {
+  const expanded = isFolderExpanded(ctx.ownerKey, node.path);
+  const containsActive = folderContainsActive(node);
+
+  const li = document.createElement('li');
+  li.className = 'project-folder'
+    + (expanded ? ' project-folder--expanded' : '')
+    + (containsActive ? ' project-folder--has-active' : '');
+  li.dataset.folderPath = node.path;
+
+  const header = document.createElement('div');
+  header.className = 'project-folder-header';
+  header.style.paddingLeft = `${ctx.baseIndent + level * INDENT_STEP}px`;
+  header.title = node.path;
+  header.addEventListener('click', () => toggleFolder(ctx.ownerKey, node.path));
+
+  // Beim Darüber-Ziehen aufklappen, damit man in zugeklappte Ordner ablegen kann.
+  // Kein Re-Render (würde den laufenden Drag zerstören) – nur Klasse + Persistenz.
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  const startHover = () => {
+    if (!Sortable.active || li.classList.contains('project-folder--expanded')) return;
+    if (hoverTimer) clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      li.classList.add('project-folder--expanded');
+      collapsedFolders.delete(folderKey(ctx.ownerKey, node.path));
+      saveCollapsedFolders();
+    }, DRAG_HOVER_EXPAND_MS);
+  };
+  const stopHover = () => { if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null; } };
+  header.addEventListener('dragenter', startHover);
+  header.addEventListener('mouseenter', startHover);
+  header.addEventListener('dragleave', stopHover);
+  header.addEventListener('mouseleave', stopHover);
+
+  const toggle = document.createElement('span');
+  toggle.className = 'folder-toggle';
+  toggle.textContent = expanded ? '▼' : '▶';
+  header.appendChild(toggle);
+
+  const icon = document.createElement('span');
+  icon.className = 'folder-icon';
+  icon.innerHTML = expanded
+    ? '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.5 4.5v8h11l2-5.5H4l-2 5.5"/><path d="M1.5 4.5V3h4l1.5 1.5H11V6"/></svg>'
+    : '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="M1.5 3h4l1.5 1.5h7.5v8h-13z"/></svg>';
+  header.appendChild(icon);
+
+  const name = document.createElement('span');
+  name.className = 'folder-name';
+  name.textContent = node.name;
+  header.appendChild(name);
+
+  const count = document.createElement('span');
+  count.className = 'folder-count';
+  count.textContent = String(node.projectCount);
+  header.appendChild(count);
+
+  li.appendChild(header);
+
+  const childrenUl = document.createElement('ul');
+  childrenUl.className = 'project-folder-children';
+  childrenUl.dataset.owner = ctx.ownerKey;
+  childrenUl.dataset.folderPath = node.path;
+  renderTreeNodes(childrenUl, node.children, ctx, level + 1);
+  li.appendChild(childrenUl);
+
+  // Drag&Drop: gleiche Gruppe wie alle anderen Listen → Projekte/Ordner können
+  // in andere Ordner gezogen werden (Umbenennung nach Rückfrage, siehe handleDrop)
+  createTreeSortable(childrenUl, ctx.dragEnabled);
+
+  nodeByEl.set(li, node);
+  return li;
+}
+
+function renderTreeNodes(container: HTMLElement, nodes: TreeNode[], ctx: RenderCtx, level: number): void {
+  for (const node of nodes) {
+    if (node.kind === 'project') {
+      const li = createProjectItem(node.project, node.name, ctx.baseIndent + level * INDENT_STEP);
+      nodeByEl.set(li, node);
+      container.appendChild(li);
+    } else {
+      container.appendChild(createFolderItem(node, ctx, level));
+    }
+  }
+}
+
+/**
+ * Legt eine SortableJS-Instanz für eine Projektliste (Top-Level einer
+ * Owner-Gruppe oder Ordner-Inhalt) an. Alle Listen teilen sich eine Gruppe,
+ * damit Einträge zwischen Ordnern und Owner-Gruppen gezogen werden können.
+ * Verschachtelte Sortables funktionieren, weil SortableJS das innerste Ziel
+ * zuerst greift (fallbackOnBody/swapThreshold wie im offiziellen Nested-Beispiel).
+ */
+function createTreeSortable(el: HTMLElement, dragEnabled: boolean): void {
+  const sortable = Sortable.create(el, {
+    group: dragEnabled ? 'sidebar-projects' : { name: 'sidebar-projects-disabled', pull: false, put: false },
+    animation: 150,
+    delay: 400,
+    delayOnTouchOnly: true,
+    touchStartThreshold: 5,
+    fallbackOnBody: true,
+    swapThreshold: 0.65,
+    draggable: dragEnabled ? '.project-item, .project-folder' : '.project-item-never',
+    ghostClass: 'sidebar-drag-ghost',
+    async onEnd(evt) {
+      if (!dragEnabled) return;
+      await handleDrop(evt);
+    },
+  });
+  sortableInstances.push(sortable);
+}
+
+/**
+ * Wertet einen abgeschlossenen Drag aus:
+ * - gleiche Liste → nur Reihenfolge speichern
+ * - andere Liste → Ordnerwechsel (Umbenennung nach Rückfrage) und/oder Owner-Wechsel
+ * Bei "Nein" oder Fehler wird aus dem unveränderten State neu gerendert, der
+ * Eintrag springt also an seine alte Position zurück.
+ */
+async function handleDrop(evt: SortableEvent): Promise<void> {
+  const item = evt.item as HTMLElement;
+  const from = evt.from as HTMLElement;
+  const to = evt.to as HTMLElement;
+
+  // Reihenfolge sofort sichern – ein späteres Re-Render verwirft den DOM-Zustand
+  const orderIds = readDomOrderIds();
+
+  if (from === to) {
+    await persistProjectOrder(orderIds);
+    return;
+  }
+
+  const node = nodeByEl.get(item);
+  if (!node) {
+    renderProjectList();
+    return;
+  }
+
+  const targetPath = to.dataset.folderPath ?? '';
+  const sourceOwner = from.dataset.owner ?? UNASSIGNED;
+  const targetOwner = to.dataset.owner ?? UNASSIGNED;
+  const ownerChanged = sourceOwner !== targetOwner;
+
+  const plan = planProjectMove(node, targetPath);
+  if (!plan) {
+    toast.error('Ein Ordner kann nicht in sich selbst verschoben werden');
+    renderProjectList();
+    return;
+  }
+
+  if (plan.renames.length > 0) {
+    const ok = await toastConfirm(describeMove(node, plan, targetPath));
+    if (!ok) {
+      // Zurückschubsen: Re-Render aus unverändertem State
+      renderProjectList();
+      return;
+    }
+  } else if (!ownerChanged) {
+    // Weder Titel noch Owner ändern sich (z.B. Self-Projekt in eigenen Ordner) → nur Reihenfolge
+    await persistProjectOrder(orderIds);
+    return;
+  }
+
+  await applyMove(plan, ownerChanged ? (targetOwner === UNASSIGNED ? null : targetOwner) : undefined, orderIds);
+}
+
+/** Text für die Rückfrage vor dem Umbenennen. */
+function describeMove(node: TreeNode, plan: MovePlan, targetPath: string): string {
+  const target = targetPath || 'oberste Ebene';
+  if (node.kind === 'project') {
+    const r = plan.renames[0];
+    return `Projekt "${r.project.title}" wird in "${r.newTitle}" umbenannt. Fortfahren?`;
+  }
+  const example = plan.renames[0];
+  const n = plan.renames.length;
+  return `Ordner "${node.path}" nach "${target}" verschieben? `
+    + `${n} ${n === 1 ? 'Projekt wird' : 'Projekte werden'} umbenannt, z.B. "${example.project.title}" → "${example.newTitle}".`;
+}
+
+/**
+ * Führt einen geplanten Move aus: Titel (Prefix) und/oder Owner der betroffenen
+ * Projekte per PUT ändern, dann Reihenfolge speichern und Liste neu laden.
+ * `newOwner === undefined` bedeutet: Owner nicht anfassen.
+ */
+async function applyMove(plan: MovePlan, newOwner: string | null | undefined, orderIds: string[]): Promise<void> {
+  const renameById = new Map(plan.renames.map(r => [r.project._id, r.newTitle]));
+  try {
+    for (const project of plan.affected) {
+      const newTitle = renameById.get(project._id);
+      if (newTitle === undefined && newOwner === undefined) continue;
+      // include_archived, damit beim PUT keine archivierten Tasks verloren gehen
+      const fresh = await api.get<ProjectDoc>(`/api/projects/${project._id}?include_archived=true`);
+      if (newTitle !== undefined) fresh.title = newTitle;
+      if (newOwner !== undefined) fresh.owner = newOwner;
+      const updated = await api.put<ProjectDoc>(`/api/projects/${project._id}`, fresh);
+      if (state.project?._id === project._id) {
+        // Aktives Projekt: Titel im Header aktualisieren (Slug bleibt, URL unverändert)
+        state.project.title = updated.title;
+        state.project.owner = updated.owner;
+        updateProjectTitle();
+      }
+    }
+    if (orderIds.length > 0) {
+      await api.post('/api/projects/reorder', { ids: orderIds });
+    }
+    await loadProjects();
+    if (plan.renames.length === 1) {
+      toast.success(`Projekt umbenannt zu "${plan.renames[0].newTitle}"`);
+    } else if (plan.renames.length > 1) {
+      toast.success(`${plan.renames.length} Projekte umbenannt`);
+    } else {
+      toast.success(`${plan.affected.length === 1 ? `"${plan.affected[0].title}"` : `${plan.affected.length} Projekte`} → ${newOwner ?? 'Nicht zugeordnet'}`);
+    }
+  } catch (err) {
+    console.error('Move project failed:', err);
+    toast.error('Verschieben fehlgeschlagen');
+    await loadProjects();
+  }
 }
 
 export function renderProjectList(): void {
@@ -339,6 +648,9 @@ export function renderProjectList(): void {
 
   // Sidebar-Header (Suche + Sort) sicherstellen
   initSidebarHeader();
+
+  // Ordner des aktiven Projekts ggf. aufklappen (nur beim Projektwechsel)
+  ensureActiveProjectVisible();
 
   // Suche + Sort auf die globale Projektliste anwenden
   const visibleProjects = sortProjects(filterProjects(state.projects));
@@ -355,70 +667,26 @@ export function renderProjectList(): void {
   sortableInstances = [];
 
   // Gruppen auf Basis der gefilterten/sortierten Projekte aufbauen
-  const groupsFiltered = new Map<string, ProjectDoc[]>();
+  const groups = new Map<string, ProjectDoc[]>();
   for (const p of visibleProjects) {
     const key = p.owner || UNASSIGNED;
-    if (!groupsFiltered.has(key)) groupsFiltered.set(key, []);
-    groupsFiltered.get(key)!.push(p);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(p);
   }
-
-  const groups = groupsFiltered;
-  const keys = sortedGroupKeys(groups);
 
   // Alle bekannten User als mögliche Gruppen anbieten (auch ohne Projekte)
   for (const u of state.allUsers) {
-    if (!groups.has(u.display_name)) {
-      groups.set(u.display_name, []);
-      keys.push(u.display_name);
-    }
+    if (!groups.has(u.display_name)) groups.set(u.display_name, []);
   }
-  // Keys neu sortieren nach Hinzufügen
-  keys.sort((a, b) => {
-    const me = state.currentUser?.display_name || '';
-    if (a === me) return -1;
-    if (b === me) return 1;
-    if (a === UNASSIGNED) return 1;
-    if (b === UNASSIGNED) return -1;
-    return a.localeCompare(b);
-  });
+  const keys = sortedGroupKeys(groups);
 
-  // Wenn nur eine Gruppe oder gar keine User → flache Liste
+  // Wenn nur eine Gruppe oder gar keine User → flache Liste (mit Ordnern)
   if (keys.length <= 1 && state.allUsers.length <= 1) {
-    const projects = groups.get(keys[0] || UNASSIGNED) || visibleProjects;
-    for (const p of projects) {
-      list.appendChild(createProjectItem(p));
-    }
-    // SortableJS für flache Liste (nur bei Custom-Sortierung)
-    if (dragEnabled) {
-      const flatSortable = Sortable.create(list as HTMLElement, {
-        group: 'sidebar-projects',
-        animation: 150,
-        delay: 400,
-        delayOnTouchOnly: true,
-        touchStartThreshold: 5,
-        draggable: '.project-item',
-        ghostClass: 'sidebar-drag-ghost',
-        async onEnd() {
-          const allItems = list.querySelectorAll<HTMLElement>('.project-item[data-id]');
-          const ids = Array.from(allItems).map(el => el.dataset.id!).filter(Boolean);
-          if (ids.length === 0) return;
-          const idIndex = new Map(ids.map((id, i) => [id, i]));
-          state.projects.sort((a, b) => {
-            const ai = idIndex.get(a._id) ?? Number.MAX_SAFE_INTEGER;
-            const bi = idIndex.get(b._id) ?? Number.MAX_SAFE_INTEGER;
-            return ai - bi;
-          });
-          try {
-            await api.post('/api/projects/reorder', { ids });
-            toast.success(t('sidebar.reorderSaved') || 'Reihenfolge gespeichert', { timeout: 1500 });
-          } catch (err) {
-            console.error('Reorder projects failed:', err);
-            toast.error('Reihenfolge konnte nicht gespeichert werden');
-          }
-        },
-      });
-      sortableInstances.push(flatSortable);
-    }
+    const ownerKey = keys[0] || UNASSIGNED;
+    const projects = groups.get(ownerKey) || visibleProjects;
+    renderTreeNodes(list, buildProjectTree(projects), { ownerKey, dragEnabled, baseIndent: 16 }, 0);
+    list.dataset.owner = ownerKey;
+    createTreeSortable(list, dragEnabled);
     return;
   }
 
@@ -453,59 +721,17 @@ export function renderProjectList(): void {
 
     groupEl.appendChild(header);
 
-    // Project-Liste (aufklappbar)
+    // Project-Liste (aufklappbar) – als Baum mit virtuellen Ordnern
     const projectsUl = document.createElement('ul');
     projectsUl.className = 'owner-projects';
     projectsUl.dataset.owner = key;
-
-    for (const p of projects) {
-      projectsUl.appendChild(createProjectItem(p));
-    }
+    renderTreeNodes(projectsUl, buildProjectTree(projects), { ownerKey: key, dragEnabled, baseIndent: 30 }, 0);
 
     groupEl.appendChild(projectsUl);
     list.appendChild(groupEl);
 
-    // SortableJS für Drag&Drop zwischen Gruppen (nur bei Custom-Sortierung)
-    const sortable = Sortable.create(projectsUl, {
-      group: dragEnabled ? 'sidebar-projects' : { name: 'sidebar-projects-disabled', pull: false, put: false },
-      animation: 150,
-      delay: 400,
-      delayOnTouchOnly: true,
-      touchStartThreshold: 5,
-      draggable: dragEnabled ? '.project-item' : '.project-item-never',
-      ghostClass: 'sidebar-drag-ghost',
-      onAdd(evt) {
-        if (!dragEnabled) return;
-        const projectId = (evt.item as HTMLElement).dataset.id;
-        const targetOwner = (evt.to as HTMLElement).dataset.owner;
-        if (projectId && targetOwner) {
-          reassignOwner(projectId, targetOwner === UNASSIGNED ? null : targetOwner);
-        }
-      },
-      async onEnd() {
-        if (!dragEnabled) return;
-        // Alle sichtbaren Projekt-Items in ihrer neuen DOM-Reihenfolge auslesen
-        const allItems = document.querySelectorAll<HTMLElement>('#project-list .project-item[data-id]');
-        const ids = Array.from(allItems).map(el => el.dataset.id!).filter(Boolean);
-        if (ids.length === 0) return;
-        // Optimistisch: state.projects entsprechend umsortieren
-        const idIndex = new Map(ids.map((id, i) => [id, i]));
-        state.projects.sort((a, b) => {
-          const ai = idIndex.get(a._id) ?? Number.MAX_SAFE_INTEGER;
-          const bi = idIndex.get(b._id) ?? Number.MAX_SAFE_INTEGER;
-          return ai - bi;
-        });
-        // Neue Reihenfolge ans Backend senden
-        try {
-          await api.post('/api/projects/reorder', { ids });
-          toast.success(t('sidebar.reorderSaved') || 'Reihenfolge gespeichert', { timeout: 1500 });
-        } catch (err) {
-          console.error('Reorder projects failed:', err);
-          toast.error('Reihenfolge konnte nicht gespeichert werden');
-        }
-      },
-    });
-    sortableInstances.push(sortable);
+    // SortableJS: Reihenfolge, Ordnerwechsel und Owner-Wechsel (siehe handleDrop)
+    createTreeSortable(projectsUl, dragEnabled);
   }
 }
 

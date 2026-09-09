@@ -227,8 +227,20 @@ body[data-theme="light"] {
   .owner-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .owner-count { font-size: 10px; color: var(--color-text-dim); background: var(--color-surface-2); border-radius: 8px; padding: 0 5px; min-width: 16px; text-align: center; flex-shrink: 0; }
   .owner-projects { list-style: none; padding: 0; max-height: 0; overflow: hidden; transition: max-height 0.2s ease; }
-  .owner-group--expanded > .owner-projects { max-height: 2000px; }
+  .owner-group--expanded > .owner-projects { max-height: 6000px; }
   .owner-projects .project-item { padding-left: 30px; }
+  /* Sidebar: virtuelle Ordner (Projekttitel mit "/") */
+  .project-folder { list-style: none; }
+  .project-folder-header { display: flex; align-items: center; gap: 6px; padding: 7px 16px; cursor: pointer; font-size: 13px; color: var(--color-text-dim); border-left: 3px solid transparent; transition: all 0.12s; user-select: none; white-space: nowrap; overflow: hidden; }
+  .project-folder-header:hover { color: var(--color-text); background: var(--color-surface-2); }
+  .project-folder--has-active:not(.project-folder--expanded) > .project-folder-header { color: var(--color-accent); border-left-color: var(--color-accent); }
+  .folder-toggle { font-size: 8px; width: 12px; text-align: center; flex-shrink: 0; }
+  .folder-icon { display: inline-flex; width: 14px; height: 14px; flex-shrink: 0; opacity: 0.85; }
+  .folder-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .folder-count { font-size: 10px; color: var(--color-text-dim); background: var(--color-surface-2); border-radius: 8px; padding: 0 5px; min-width: 16px; text-align: center; flex-shrink: 0; }
+  .project-folder-children { list-style: none; padding: 0; margin: 0; display: none; }
+  .project-folder--expanded > .project-folder-children { display: block; }
+  .project-folder-children .project-item .project-name { font-size: 13px; }
   .sidebar-drag-ghost { opacity: 0.4; }
   .project-rename-input { background: var(--color-surface-2); border: 1px solid var(--color-accent); border-radius: 3px; color: var(--color-text); font-family: var(--font-sans); font-size: 13px; padding: 2px 6px; width: 100%; outline: none; }
 
